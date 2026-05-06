@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
-.desktop.ini
+desktop.ini
 *.exe
 .claude/
+批量替换/文件内容替换/

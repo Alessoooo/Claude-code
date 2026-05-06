@@ -2,7 +2,7 @@
 Word 占位符批量替换工具（GUI 版）
 ================================
 功能：根据 Excel 映射表，批量替换 Word 文件中的占位符（以 * 结尾的字段），
-      替换后的文字以黄色高亮标记。
+      替换后的文字保留原占位符格式。
 
 使用：
   - 将本程序、Word 文件和 Excel 文件放在同一文件夹
@@ -12,12 +12,12 @@ Word 占位符批量替换工具（GUI 版）
 依赖：python-docx, openpyxl（打包后无需安装）
 """
 
-import os
 import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
+from datetime import datetime
 
 import openpyxl
 # 显式导入 PyInstaller 打包时容易遗漏的 openpyxl 子模块
@@ -32,7 +32,7 @@ import openpyxl.writer              # noqa: F401
 import openpyxl.comments.shape_writer  # noqa: F401
 from docx import Document
 from docx.oxml.ns import qn
-from docx.oxml import OxmlElement
+
 from copy import deepcopy
 
 
@@ -40,8 +40,8 @@ from copy import deepcopy
 # 核心处理逻辑
 # ============================================================
 
-HIGHLIGHT_COLOR = "yellow"
 OUTPUT_DIR_NAME = "已改"
+COMPANY_KEY = "公司简称*"
 
 
 def load_mapping(xlsx_path):
@@ -52,15 +52,13 @@ def load_mapping(xlsx_path):
         key = row[0] if len(row) > 0 else None
         value = row[1] if len(row) > 1 else None
         if key and str(key).strip():
-            mapping[str(key).strip()] = str(value) if value is not None else ''
+            if isinstance(value, datetime):
+                value = value.strftime('%Y-%m-%d')
+            else:
+                value = str(value) if value is not None else ''
+            mapping[str(key).strip()] = value
     return mapping
 
-
-def add_highlight(run):
-    rPr = run._element.get_or_add_rPr()
-    hl = OxmlElement('w:highlight')
-    hl.set(qn('w:val'), HIGHLIGHT_COLOR)
-    rPr.insert(0, hl)
 
 
 def copy_run_font(src_run, dst_run):
@@ -69,9 +67,6 @@ def copy_run_font(src_run, dst_run):
         return
     dst_rPr = dst_run._element.get_or_add_rPr()
     for child in list(src_rPr):
-        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-        if tag == 'highlight':
-            continue
         existing = dst_rPr.find(child.tag)
         if existing is not None:
             dst_rPr.remove(existing)
@@ -90,7 +85,7 @@ def build_segments(text, mapping):
             start = pos + 1
 
     if not matches:
-        return [(text, False)]
+        return [(text, False, 0, len(text))]
 
     matches.sort(key=lambda x: (x[0], -(x[1] - x[0])))
 
@@ -105,12 +100,12 @@ def build_segments(text, mapping):
     cursor = 0
     for start, end, key in filtered:
         if cursor < start:
-            segments.append((text[cursor:start], False))
-        segments.append((mapping[key], True))
+            segments.append((text[cursor:start], False, cursor, start))
+        segments.append((mapping[key], True, start, end))
         cursor = end
 
     if cursor < len(text):
-        segments.append((text[cursor:], False))
+        segments.append((text[cursor:], False, cursor, len(text)))
 
     return segments
 
@@ -121,11 +116,17 @@ def process_paragraph(para, mapping):
         return False
 
     segments = build_segments(text, mapping)
-    if not any(is_repl for _, is_repl in segments):
+    if not any(is_repl for _, is_repl, _, _ in segments):
         return False
 
-    original_runs = para.runs
-    ref_run = original_runs[0] if original_runs else None
+    original_runs = list(para.runs)
+    run_map = []
+    pos = 0
+    for r in original_runs:
+        if r.text:
+            run_map.append((pos, pos + len(r.text), r))
+            pos += len(r.text)
+
     p_element = para._element
 
     tags_to_remove = {'r', 'ins', 'del', 'moveFrom', 'moveTo'}
@@ -134,14 +135,33 @@ def process_paragraph(para, mapping):
         if tag in tags_to_remove:
             p_element.remove(child)
 
-    for seg_text, is_replaced in segments:
+    for seg_text, is_replaced, orig_start, orig_end in segments:
         if not seg_text:
             continue
-        run = para.add_run(seg_text)
-        if ref_run is not None:
-            copy_run_font(ref_run, run)
+
         if is_replaced:
-            add_highlight(run)
+            ref_run = None
+            for rs, re, r in run_map:
+                if rs < orig_end and re > orig_start:
+                    ref_run = r
+                    break
+            if ref_run is None and original_runs:
+                ref_run = original_runs[0]
+            run = para.add_run(seg_text)
+            if ref_run is not None:
+                copy_run_font(ref_run, run)
+        else:
+            for rs, re, r in run_map:
+                if rs >= orig_end:
+                    break
+                if re <= orig_start:
+                    continue
+                overlap_start = max(rs, orig_start)
+                overlap_end = min(re, orig_end)
+                sub_text = r.text[overlap_start - rs:overlap_end - rs]
+                if sub_text:
+                    new_run = para.add_run(sub_text)
+                    copy_run_font(r, new_run)
 
     return True
 
@@ -167,6 +187,16 @@ def process_table(table, mapping):
     return count
 
 
+def _process_part(part, mapping):
+    count = 0
+    for para in part.paragraphs:
+        if process_paragraph(para, mapping):
+            count += 1
+    for table in part.tables:
+        count += process_table(table, mapping)
+    return count
+
+
 def process_document(input_path, output_path, mapping):
     doc = Document(input_path)
     replaced = 0
@@ -180,22 +210,11 @@ def process_document(input_path, output_path, mapping):
 
     for section in doc.sections:
         for header in (section.header, section.first_page_header, section.even_page_header):
-            if header is None:
-                continue
-            for para in header.paragraphs:
-                if process_paragraph(para, mapping):
-                    replaced += 1
-            for table in header.tables:
-                replaced += process_table(table, mapping)
-
+            if header is not None:
+                replaced += _process_part(header, mapping)
         for footer in (section.footer, section.first_page_footer, section.even_page_footer):
-            if footer is None:
-                continue
-            for para in footer.paragraphs:
-                if process_paragraph(para, mapping):
-                    replaced += 1
-            for table in footer.tables:
-                replaced += process_table(table, mapping)
+            if footer is not None:
+                replaced += _process_part(footer, mapping)
 
     if replaced > 0:
         doc.save(output_path)
@@ -297,6 +316,9 @@ class App:
         self.excel_path = None
         self.mapping = {}
 
+        output_dir = self.work_dir / OUTPUT_DIR_NAME
+
+        # Excel：仅扫描根目录
         for f in sorted(self.work_dir.iterdir()):
             if f.is_dir():
                 continue
@@ -307,9 +329,16 @@ class App:
                     self.tree.insert("", tk.END, values=("✓ 已识别", f"Excel: {f.name}"))
                 else:
                     self.tree.insert("", tk.END, values=("⚠ 忽略", f"Excel: {f.name} (仅使用第一个)"))
-            elif lower.endswith('.docx') and not f.name.startswith('~'):
-                self.docx_files.append(f)
-                self.tree.insert("", tk.END, values=("待处理", f"Word: {f.name}"))
+
+        # Word：递归扫描所有 docx（排除已改目录）
+        for f in sorted(self.work_dir.rglob('*.docx')):
+            if f.name.startswith('~'):
+                continue
+            if output_dir in f.parents:
+                continue
+            self.docx_files.append(f)
+            rel_path = f.relative_to(self.work_dir)
+            self.tree.insert("", tk.END, values=("待处理", f"Word: {rel_path}"))
 
         # 检查状态
         if self.excel_path and self.docx_files:
@@ -355,32 +384,34 @@ class App:
         errors = 0
 
         for f in self.docx_files:
-            name, ext = os.path.splitext(f.name)
-            output_path = output_dir / f"{name}{ext}"
+            rel_path = f.relative_to(self.work_dir)
+            company = self.mapping.get(COMPANY_KEY, '')
+            suffix = f"（{company}）" if company else ""
+            output_path = output_dir / f"{f.stem}{suffix}{f.suffix}"
 
             try:
                 count = process_document(str(f), str(output_path), self.mapping)
 
                 if count > 0:
-                    self.root.after(0, self._log, f"[✓] {count:3d} 处  {f.name}")
+                    self.root.after(0, self._log, f"[✓] {count:3d} 处  {rel_path}")
                 else:
-                    self.root.after(0, self._log, f"[—]  0 处  {f.name}（无匹配占位符）")
+                    self.root.after(0, self._log, f"[—]  0 处  {rel_path}（无匹配占位符）")
 
                 # 更新列表状态
                 for item in self.tree.get_children():
                     vals = self.tree.item(item, "values")
-                    if vals[1] == f"Word: {f.name}":
+                    if vals[1] == f"Word: {rel_path}":
                         status = "已完成" if count > 0 else "无匹配"
                         self.tree.item(item, values=(status, vals[1]))
                         break
 
                 total += count
             except Exception as e:
-                self.root.after(0, self._log, f"[✗] 错误  {f.name}: {e}")
+                self.root.after(0, self._log, f"[✗] 错误  {rel_path}: {e}")
                 errors += 1
                 for item in self.tree.get_children():
                     vals = self.tree.item(item, "values")
-                    if vals[1] == f"Word: {f.name}":
+                    if vals[1] == f"Word: {rel_path}":
                         self.tree.item(item, values=("失败", vals[1]))
                         break
 
