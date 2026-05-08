@@ -40,7 +40,7 @@ from copy import deepcopy
 # 核心处理逻辑
 # ============================================================
 
-OUTPUT_DIR_NAME = "已改"
+OUTPUT_DIR_NAME = "...已改"
 COMPANY_KEY = "公司简称*"
 
 
@@ -55,8 +55,9 @@ def load_mapping(xlsx_path):
             if isinstance(value, datetime):
                 value = value.strftime('%Y-%m-%d')
             else:
-                value = str(value) if value is not None else ''
-            mapping[str(key).strip()] = value
+                value = str(value).strip() if value is not None else ''
+            if value:
+                mapping[str(key).strip()] = value
     return mapping
 
 
@@ -387,7 +388,8 @@ class App:
             rel_path = f.relative_to(self.work_dir)
             company = self.mapping.get(COMPANY_KEY, '')
             suffix = f"（{company}）" if company else ""
-            output_path = output_dir / f"{f.stem}{suffix}{f.suffix}"
+            output_path = output_dir / rel_path.parent / f"{f.stem}{suffix}{f.suffix}"
+            output_path.parent.mkdir(parents=True, exist_ok=True)
 
             try:
                 count = process_document(str(f), str(output_path), self.mapping)
